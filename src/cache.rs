@@ -99,37 +99,10 @@ pub fn save_to(dir: &Path, snap: &Snapshot) -> Result<PathBuf, String> {
     let mut snap = snap.clone();
     snap.prune();
     snap.version = CACHE_VERSION;
-    fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     let path = cache_path(dir);
-    let tmp = dir.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
     let json = serde_json::to_vec(&snap).map_err(|e| format!("Serialize error: {e}"))?;
-    write_private(&tmp, &json).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed writing {}: {e}", path.display())
-    })?;
+    crate::config::write_private_atomic(&path, &json)?;
     Ok(path)
-}
-
-/// Creates/truncates `path` readable by the owner only, then writes `bytes`.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` only applies to newly created files; fix up a leftover temp file too.
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    f.write_all(bytes)?;
-    f.sync_all()
 }
 
 /// Deletes `dir/cache.json` (missing is fine).

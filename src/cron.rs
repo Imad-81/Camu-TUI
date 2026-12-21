@@ -1,4 +1,4 @@
-use crate::api::{build_payload, find_new_gatepass_id, format_camu_iso, login_or_restore, parse_flexible_time};
+use crate::api::{build_payload, format_camu_iso, login_or_restore_book, parse_flexible_time};
 use crate::config::{self, Config};
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use std::collections::HashSet;
@@ -31,10 +31,7 @@ pub fn log_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("cron.log"))
 }
 
-pub fn save_credentials(base_url: &str, email: &str, password: &str) -> Result<(), String> {
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
-    let path = creds_path()?;
+pub(crate) fn save_credentials_to(path: &std::path::Path, base_url: &str, email: &str, password: &str) -> Result<(), String> {
     let escape = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
     let content = format!(
         "CAMU_BASE_URL=\"{}\"\nCAMU_EMAIL=\"{}\"\nCAMU_PASSWORD=\"{}\"\n",
@@ -42,16 +39,11 @@ pub fn save_credentials(base_url: &str, email: &str, password: &str) -> Result<(
         escape(email.trim()),
         escape(password),
     );
-    fs::write(&path, content).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    config::write_private_atomic(path, content.as_bytes())
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)
-            .map_err(|e| format!("Failed chmod 600 on {}: {e}", path.display()))?;
-    }
-    Ok(())
+pub fn save_credentials(base_url: &str, email: &str, password: &str) -> Result<(), String> {
+    save_credentials_to(&creds_path()?, base_url, email, password)
 }
 
 pub fn resolve_binary_path() -> Result<PathBuf, String> {
@@ -266,7 +258,7 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let today = Local::now().date_naive();
     let dates = compute_weekly_dates(today, &cfg);
 
-    let (client, ctx, _types, book, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let (client, ctx, book, _reused) = login_or_restore_book(&base_url, &email, &password)?;
     let existing = book.passes;
     let active_dates: HashSet<String> = existing
         .iter()
@@ -303,10 +295,8 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for (idx, date) in dates.into_iter().enumerate() {
-        if idx > 0 && !dry_run {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
+    let mut did_request = false;
+    for date in dates {
         let date_str = date.format("%Y-%m-%d").to_string();
         if auto_approve && let Some(pending_id) = pending_by_date.get(&date_str) {
             if dry_run {
@@ -315,6 +305,10 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
                     date.format("%a")
                 ));
             } else {
+                if did_request {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+                did_request = true;
                 match client.approve_gatepass(&ctx, pending_id) {
                     Ok(_) => {
                         approved += 1;
@@ -350,46 +344,41 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
             continue;
         }
 
+        if did_request {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+        did_request = true;
         let payload = build_payload(&ctx, &cfg.pass_cd, frdt_iso.clone(), todt_iso.clone(), &cfg.reason);
         match client.create_gatepass(&payload) {
             Ok(crt_data) => {
                 created += 1;
                 if auto_approve {
-                    match client.list_gatepasses(&ctx.stu_id) {
-                        Ok(after) => {
-                            let new_id = find_new_gatepass_id(
-                                &crt_data,
-                                &after,
-                                &existing_ids,
-                                &frdt_iso,
-                                &todt_iso,
-                                &cfg.reason,
-                            );
-                            for r in &after {
-                                if !r.id.is_empty() {
-                                    existing_ids.insert(r.id.clone());
-                                }
+                    match client.resolve_created_gatepass_id(
+                        &ctx.stu_id,
+                        &crt_data,
+                        &mut existing_ids,
+                        &frdt_iso,
+                        &todt_iso,
+                        &cfg.reason,
+                    ) {
+                        Ok(Some(id)) => match client.approve_gatepass(&ctx, &id) {
+                            Ok(_) => {
+                                approved += 1;
+                                lines.push(format!(
+                                    "  OK   {date_str} ({}) — created & parent-approved ({id})",
+                                    date.format("%a")
+                                ));
                             }
-                            if let Some(id) = new_id {
-                                match client.approve_gatepass(&ctx, &id) {
-                                    Ok(_) => {
-                                        approved += 1;
-                                        lines.push(format!(
-                                            "  OK   {date_str} ({}) — created & parent-approved ({id})",
-                                            date.format("%a")
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        failed += 1;
-                                        lines.push(format!(
-                                            "  WARN {date_str} — created ({id}), approve failed: {e}"
-                                        ));
-                                    }
-                                }
-                            } else {
+                            Err(e) => {
                                 failed += 1;
-                                lines.push(format!("  WARN {date_str} — created, could not find _id to approve"));
+                                lines.push(format!(
+                                    "  WARN {date_str} — created ({id}), approve failed: {e}"
+                                ));
                             }
+                        },
+                        Ok(None) => {
+                            failed += 1;
+                            lines.push(format!("  WARN {date_str} — created, could not find _id to approve"));
                         }
                         Err(e) => {
                             failed += 1;
@@ -433,7 +422,7 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
         .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
         .map_err(|_| "Missing CAMU_PASSWORD. Sign in via `camu` first.".to_string())?;
 
-    let (client, ctx, _types, book, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let (client, ctx, book, _reused) = login_or_restore_book(&base_url, &email, &password)?;
     let all_passes = book.passes;
     if ctx.user_type != "parent" {
         return Err(format!("Parent login required to approve (got role={}).", ctx.user_type));
@@ -494,5 +483,28 @@ mod tests {
         assert!(line.starts_with(CRON_SCHEDULE));
         assert!(line.contains("--run-weekly"));
         assert!(line.ends_with(CRON_MARKER));
+    }
+
+    #[test]
+    fn save_credentials_to_escapes_and_is_private_atomic() {
+        let dir = crate::config::tests::temp_dir("cron-creds");
+        let path = dir.join("cron.env");
+        save_credentials_to(&path, "https://student.camu.in ", " user@example.com ", r#"p"a\ss"#).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            content,
+            "CAMU_BASE_URL=\"https://student.camu.in\"\nCAMU_EMAIL=\"user@example.com\"\nCAMU_PASSWORD=\"p\\\"a\\\\ss\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind");
     }
 }

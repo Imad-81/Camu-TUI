@@ -182,12 +182,9 @@ pub fn load_check(dir: &Path) -> Option<CheckCache> {
 }
 
 pub fn save_check(dir: &Path, check: &CheckCache) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     let path = dir.join(CHECK_FILE);
-    let tmp = dir.join(format!("{CHECK_FILE}.{}.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(check).map_err(|e| format!("Serialize error: {e}"))?;
-    fs::write(&tmp, json).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    crate::config::write_atomic(&path, json.as_bytes())?;
     Ok(path)
 }
 

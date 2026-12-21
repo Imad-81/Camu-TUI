@@ -255,14 +255,66 @@ pub fn load_from(dir: &Path) -> (Config, ConfigSource) {
     (Config::default(), ConfigSource::Defaults)
 }
 
+/// Atomically writes `bytes` to `path` via a unique same-directory temp file + rename.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// Atomically writes `bytes` to `path` readable only by the owner (`0600` on Unix from creation).
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_impl(path, bytes, true)
+}
+
+fn write_atomic_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut f = opts.open(&tmp).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed chmod 600 on {}: {e}", tmp.display()));
+        }
+    }
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {e}", tmp.display()));
+    }
+    drop(f);
+
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed writing {}: {e}", path.display())
+    })
+}
+
 /// Atomically writes `config.json` into `dir` (temp file + rename).
 pub fn save_to(dir: &Path, cfg: &Config) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     let path = dir.join(CONFIG_FILE);
-    let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
-    fs::write(&tmp, json).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    write_atomic(&path, json.as_bytes())?;
     Ok(path)
 }
 
@@ -499,5 +551,47 @@ pub(crate) mod tests {
         let f = DayFilter::EveryDay;
         assert_eq!(f.next().next().next(), f);
         assert_eq!(f.next().prev(), f);
+    }
+
+    #[test]
+    fn write_private_atomic_round_trips_and_handles_concurrency() {
+        let dir = temp_dir("atomic-private");
+        let target = dir.join("secret.json");
+
+        write_private_atomic(&target, br#"{"v":1}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_atomic(&target, br#"{"v":2}"#).unwrap();
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let body = format!(r#"{{"thread":{i},"iter":{j}}}"#);
+                        write_private_atomic(&target, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_content = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_content).unwrap();
+        assert!(parsed.get("thread").is_some() && parsed.get("iter").is_some());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind");
     }
 }

@@ -15,7 +15,6 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const CACHE_FILE: &str = "bar-cache.json";
@@ -239,29 +238,9 @@ pub fn load_cache(dir: &Path) -> Option<BarCache> {
 
 /// Atomic, `0600` write (temp file + rename).
 pub fn save_cache(dir: &Path, cache: &BarCache) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     let path = cache_path(dir);
-    let tmp = dir.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(cache).map_err(|e| format!("Serialize error: {e}"))?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    f.write_all(json.as_bytes()).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-    drop(f);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed writing {}: {e}", path.display())
-    })
+    config::write_private_atomic(&path, json.as_bytes())
 }
 
 /// Held while one process refreshes, so bars polling in parallel don't all hit MyCamu.
@@ -831,19 +810,24 @@ fn live_fetch(cfg: &Config, today: NaiveDate) -> Result<Snapshot, String> {
     let password = env_nonempty("CAMU_PASSWORD").or_else(|| env_nonempty("CAMU_PARENT_PASSWORD"));
     let (client, ctx, book) = match (email, password) {
         (Some(e), Some(p)) => {
-            let (c, ctx, _types, book, _reused) = api::login_or_restore(&base_url, &e, &p)?;
+            let (c, ctx, book, _reused) = api::login_or_restore_book(&base_url, &e, &p)?;
             (c, ctx, book)
         }
         _ => {
-            let (c, ctx, _types, book, _email) = api::restore_saved_session(Some(&base_url))?;
+            let (c, ctx, book, _email) = api::restore_saved_session_book(Some(&base_url))?;
             (c, ctx, book)
         }
     };
     if !ctx.has_program_meta() {
         return Err("Session lacks program details — sign in once in camu.".to_string());
     }
-    let day = client.get_timetable(&ctx, today)?;
-    let att = client.get_attendance(&ctx).ok();
+    let (day_res, att) = std::thread::scope(|s| {
+        let att_handle = s.spawn(|| client.get_attendance(&ctx).ok());
+        let day_res = client.get_timetable(&ctx, today);
+        let att = att_handle.join().ok().flatten();
+        (day_res, att)
+    });
+    let day = day_res?;
     let pending = book.passes.iter().filter(|r| r.needs_parent_approval()).count();
     Ok(Snapshot::build(today, &ctx.student_name, &day, att.as_ref(), pending))
 }

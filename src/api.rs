@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "https://student.camu.in";
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_RETRIES: usize = 2;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionContext {
@@ -165,19 +169,13 @@ pub fn load_saved_session() -> Option<SavedSession> {
     serde_json::from_str(&raw).ok()
 }
 
-pub fn write_saved_session(session: &SavedSession) -> Result<(), String> {
-    let path = session_cache_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
-    }
+pub(crate) fn write_saved_session_to(path: &std::path::Path, session: &SavedSession) -> Result<(), String> {
     let json = serde_json::to_string_pretty(session).map_err(|e| format!("Serialize error: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::config::write_private_atomic(path, json.as_bytes())
+}
+
+pub fn write_saved_session(session: &SavedSession) -> Result<(), String> {
+    write_saved_session_to(&session_cache_path()?, session)
 }
 
 pub fn clear_saved_session() {
@@ -349,6 +347,11 @@ pub struct GatepassApplyPayload {
     pub stu_id: Option<String>,
 }
 
+enum RequestKind<'a> {
+    Get,
+    Post(&'a Value),
+}
+
 #[derive(Debug, Clone)]
 pub struct CamuClient {
     base_url: String,
@@ -356,12 +359,15 @@ pub struct CamuClient {
     cookies: Arc<Mutex<BTreeMap<String, String>>>,
     api_key: Option<String>,
     tz_offset: i32,
+    max_retries: usize,
+    retry_base_delay: Duration,
 }
 
 impl CamuClient {
     pub fn new(base_url: &str) -> Result<Self, String> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
@@ -374,7 +380,16 @@ impl CamuClient {
             cookies: Arc::new(Mutex::new(BTreeMap::new())),
             api_key: None,
             tz_offset,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry_policy(mut self, max_retries: usize, retry_base_delay: Duration) -> Self {
+        self.max_retries = max_retries;
+        self.retry_base_delay = retry_base_delay;
+        self
     }
 
     pub fn from_saved_session(saved: &SavedSession) -> Result<Self, String> {
@@ -485,45 +500,75 @@ impl CamuClient {
         format!("HTTP {} on {method} {path}: {text}", status.as_u16())
     }
 
-    fn get_output(&self, path: &str) -> Result<Value, String> {
+    fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 500 | 502 | 503 | 504)
+    }
+
+    fn send_output(&self, kind: RequestKind<'_>, path: &str, retry_transient: bool) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .http
-            .get(&url)
-            .headers(self.build_headers())
-            .send()
-            .map_err(|e| format!("GET {path} failed: {e}"))?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        self.store_response_cookies(&resp_headers);
-        let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
-        if !status.is_success() {
-            return Err(Self::format_http_error("GET", path, status, &resp_headers, &text));
+        let method = match kind {
+            RequestKind::Get => "GET",
+            RequestKind::Post(_) => "POST",
+        };
+        let max_attempts = if retry_transient { self.max_retries + 1 } else { 1 };
+
+        for attempt in 0..max_attempts {
+            let req = match kind {
+                RequestKind::Get => self.http.get(&url),
+                RequestKind::Post(body) => self.http.post(&url).json(body),
+            };
+            let resp = match req.headers(self.build_headers()).send() {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(self.retry_base_delay.saturating_mul(1u32 << attempt));
+                        continue;
+                    }
+                    return Err(format!("{method} {path} failed: {e}"));
+                }
+            };
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            self.store_response_cookies(&resp_headers);
+            let text = match resp.text() {
+                Ok(t) => t,
+                Err(e) => {
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(self.retry_base_delay.saturating_mul(1u32 << attempt));
+                        continue;
+                    }
+                    return Err(format!("Failed reading response body: {e}"));
+                }
+            };
+            if !status.is_success() {
+                if Self::is_retryable_status(status) && attempt + 1 < max_attempts {
+                    std::thread::sleep(self.retry_base_delay.saturating_mul(1u32 << attempt));
+                    continue;
+                }
+                return Err(Self::format_http_error(method, path, status, &resp_headers, &text));
+            }
+            let parsed: Value =
+                serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from {method} {path}: {e}"))?;
+            return Ok(parsed.get("output").cloned().unwrap_or(parsed));
         }
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from GET {path}: {e}"))?;
-        Ok(parsed.get("output").cloned().unwrap_or(parsed))
+
+        unreachable!("at least one attempt is always executed")
+    }
+
+    fn get_output_read(&self, path: &str) -> Result<Value, String> {
+        self.send_output(RequestKind::Get, path, true)
+    }
+
+    fn get_output_no_retry(&self, path: &str) -> Result<Value, String> {
+        self.send_output(RequestKind::Get, path, false)
+    }
+
+    fn post_output_read(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.send_output(RequestKind::Post(body), path, true)
     }
 
     fn post_output(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(self.build_headers())
-            .json(body)
-            .send()
-            .map_err(|e| format!("POST {path} failed: {e}"))?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        self.store_response_cookies(&resp_headers);
-        let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
-        if !status.is_success() {
-            return Err(Self::format_http_error("POST", path, status, &resp_headers, &text));
-        }
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from POST {path}: {e}"))?;
-        Ok(parsed.get("output").cloned().unwrap_or(parsed))
+        self.send_output(RequestKind::Post(body), path, false)
     }
 
     pub fn login(&mut self, email: &str, password: &str) -> Result<SessionContext, String> {
@@ -630,31 +675,31 @@ impl CamuClient {
     /// One day's timetable (periods + holidays).
     pub fn get_timetable(&self, ctx: &SessionContext, date: NaiveDate) -> Result<DayTimetable, String> {
         let user_time = Local::now().format("%d-%m-%Y, %I:%M %p").to_string();
-        let output = self.post_output("/api/Timetable/get", &timetable_body(ctx, date, &user_time))?;
+        let output = self.post_output_read("/api/Timetable/get", &timetable_body(ctx, date, &user_time))?;
         DayTimetable::from_output(&output)
     }
 
     /// The Monday–Sunday week containing `date` (classes + holidays).
     pub fn get_week_timetable(&self, ctx: &SessionContext, date: NaiveDate) -> Result<WeekTimetable, String> {
-        let output = self.post_output("/api/Timetable/get", &week_timetable_body(ctx, date))?;
+        let output = self.post_output_read("/api/Timetable/get", &week_timetable_body(ctx, date))?;
         WeekTimetable::from_output(&output, week_monday(date))
     }
 
     /// Overall, monthly and subject-wise attendance.
     pub fn get_attendance(&self, ctx: &SessionContext) -> Result<AttendanceSummary, String> {
-        let output = self.post_output("/api/Attendance/getDtaForStupage", &attendance_body(ctx))?;
+        let output = self.post_output_read("/api/Attendance/getDtaForStupage", &attendance_body(ctx))?;
         AttendanceSummary::from_output(&output)
     }
 
     /// Period-by-period attendance for one subject (newest first).
     pub fn get_attendance_log(&self, ctx: &SessionContext, subj_id: &str) -> Result<Vec<AttendanceLogEntry>, String> {
-        let output = self.post_output("/api/getAttendanceByAttTypAndSubj", &attendance_log_body(ctx, subj_id))?;
+        let output = self.post_output_read("/api/getAttendanceByAttTypAndSubj", &attendance_log_body(ctx, subj_id))?;
         AttendanceLogEntry::list_from_output(&output)
     }
 
     /// Active student leave types (`STUD_LEAVE_TYPE`: OD, Medical, …).
     pub fn get_leave_types(&self, ctx: &SessionContext) -> Result<Vec<LeaveType>, String> {
-        let output = self.post_output("/api/rapplication/getAllEnterperises", &leave::leave_types_body(ctx))?;
+        let output = self.post_output_read("/api/rapplication/getAllEnterperises", &leave::leave_types_body(ctx))?;
         leave::parse_leave_types(&output)
     }
 
@@ -665,13 +710,13 @@ impl CamuClient {
 
     /// Selectable (unique) periods across `from..=to`.
     pub fn get_range_periods(&self, ctx: &SessionContext, from: NaiveDate, to: NaiveDate) -> Result<Vec<Period>, String> {
-        let output = self.post_output("/api/Timetable/get", &leave::range_periods_body(ctx, from, to))?;
+        let output = self.post_output_read("/api/Timetable/get", &leave::range_periods_body(ctx, from, to))?;
         leave::parse_unique_periods(&output)
     }
 
     /// Cancels a submitted leave / OD (`GET /api/Leave/changeStus/<_id>/<refId>`).
     pub fn cancel_leave(&self, rec: &LeaveRecord) -> Result<(), String> {
-        let output = self.get_output(&rec.cancel_path())?;
+        let output = self.get_output_no_retry(&rec.cancel_path())?;
         leave::parse_cancel_response(&output)
     }
 
@@ -683,7 +728,7 @@ impl CamuClient {
     }
 
     pub fn get_student_detail(&self, stu_id: &str) -> Result<Value, String> {
-        let output = self.get_output(&format!("/api/getStudentDetailById/{stu_id}"))?;
+        let output = self.get_output_read(&format!("/api/getStudentDetailById/{stu_id}"))?;
         if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
             return Err(format!("getStudentDetailById failed: {errs}"));
         }
@@ -691,7 +736,7 @@ impl CamuClient {
     }
 
     pub fn get_gatepass_types(&self) -> Result<Vec<GatepassType>, String> {
-        let output = self.post_output("/api/gatepasses/fetch-gatepasses-types", &json!({}))?;
+        let output = self.post_output_read("/api/gatepasses/fetch-gatepasses-types", &json!({}))?;
         if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
             return Err(format!("fetch-gatepasses-types failed: {errs}"));
         }
@@ -707,7 +752,7 @@ impl CamuClient {
 
     /// Gate passes and leaves / ODs from one `getAllleave/` call.
     pub fn list_leave_book(&self, stu_id: &str) -> Result<LeaveBook, String> {
-        let output = self.post_output(
+        let output = self.post_output_read(
             "/api/Leave/getAllleave/",
             &json!({ "StuID": stu_id, "isFrmReact": true }),
         )?;
@@ -760,16 +805,85 @@ impl CamuClient {
     }
 
     pub fn cancel_gatepass(&self, gatepass_id: &str) -> Result<(), String> {
-        let output = self.get_output(&format!("/api/gatepasses/cancelstatus/{gatepass_id}"))?;
+        let output = self.get_output_no_retry(&format!("/api/gatepasses/cancelstatus/{gatepass_id}"))?;
         if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
             return Err(format!("Cancel failed: {errs}"));
         }
         Ok(())
     }
+
+    /// Resolves the newly created gate pass `_id`: returns it directly from `crt_data` when
+    /// present (0 extra HTTP calls), otherwise falls back to `list_gatepasses`.
+    pub fn resolve_created_gatepass_id(
+        &self,
+        stu_id: &str,
+        crt_data: &Value,
+        existing_ids: &mut HashSet<String>,
+        frdt_iso: &str,
+        todt_iso: &str,
+        reason: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(id) = extract_created_gatepass_id(crt_data) {
+            existing_ids.insert(id.clone());
+            return Ok(Some(id));
+        }
+        let after = self.list_gatepasses(stu_id)?;
+        let new_id = find_new_gatepass_id(crt_data, &after, existing_ids, frdt_iso, todt_iso, reason);
+        existing_ids.extend(after.into_iter().filter(|r| !r.id.is_empty()).map(|r| r.id));
+        Ok(new_id)
+    }
 }
 
 /// Client, student context, pass types, existing passes & leaves, and whether the cached cookie was reused.
 pub type LoginResult = (CamuClient, SessionContext, Vec<GatepassType>, LeaveBook, bool);
+
+/// Client, student context, existing passes & leaves, and whether the cached cookie was reused.
+pub type LoginBookResult = (CamuClient, SessionContext, LeaveBook, bool);
+
+/// Reuses a cached session cookie from ~/.config/camu-gatepass-tui/session.json when still valid,
+/// loading only the leave book (skipping `get_gatepass_types` for headless callers that don't need it).
+pub fn login_or_restore_book(
+    base_url: &str,
+    email: &str,
+    password: &str,
+) -> Result<LoginBookResult, String> {
+    let normalized_url = base_url.trim().trim_end_matches('/');
+    let normalized_email = email.trim();
+
+    if let Some(saved) = load_saved_session()
+        && saved.base_url.eq_ignore_ascii_case(normalized_url)
+        && saved.email.eq_ignore_ascii_case(normalized_email)
+        && !saved.cookies.is_empty()
+        && let Ok(client) = CamuClient::from_saved_session(&saved)
+    {
+        match client.list_leave_book(&saved.ctx.stu_id) {
+            Ok(book) => {
+                if !saved.ctx.has_program_meta()
+                    && let Ok(mut fresh) = CamuClient::new(normalized_url)
+                    && let Ok(ctx) = fresh.login(normalized_email, password)
+                {
+                    let _ = write_saved_session(&fresh.export_session(normalized_email, &ctx));
+                    return Ok((fresh, ctx, book, false));
+                }
+                let _ = write_saved_session(&client.export_session(normalized_email, &saved.ctx));
+                return Ok((client, saved.ctx, book, true));
+            }
+            Err(e) => {
+                if is_transient_error(&e) {
+                    return Err(e);
+                }
+                clear_saved_session();
+            }
+        }
+    }
+
+    let mut client = CamuClient::new(normalized_url)?;
+    let ctx = client.login(normalized_email, password)?;
+    let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
+    let book = client.list_leave_book(&ctx.stu_id)?;
+    let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
+    Ok((client, ctx, book, false))
+}
 
 /// Reuses a cached session cookie from ~/.config/camu-gatepass-tui/session.json when still valid,
 /// avoiding redundant POST /login/validate calls (which MyCamu strictly rate-limits).
@@ -787,8 +901,13 @@ pub fn login_or_restore(
         && !saved.cookies.is_empty()
         && let Ok(client) = CamuClient::from_saved_session(&saved)
     {
-        match (client.get_gatepass_types(), client.list_leave_book(&saved.ctx.stu_id)) {
-            (Ok(types), Ok(passes)) => {
+        // Probe with list_leave_book first so an expired/rate-limited/offline session fails fast
+        // in one request instead of eagerly firing both calls.
+        let probe = client
+            .list_leave_book(&saved.ctx.stu_id)
+            .and_then(|book| client.get_gatepass_types().map(|types| (types, book)));
+        match probe {
+            Ok((types, passes)) => {
                 // Sessions cached by older versions lack program metadata (timetable &
                 // attendance): sign in once more to pick it up, but keep the working cached
                 // session if that fails (e.g. /login/validate is rate-limited).
@@ -803,7 +922,7 @@ pub fn login_or_restore(
                 let _ = write_saved_session(&client.export_session(normalized_email, &saved.ctx));
                 return Ok((client, saved.ctx, types, passes, true));
             }
-            (Err(e), _) | (_, Err(e)) => {
+            Err(e) => {
                 // Rate-limited, offline or a server hiccup: keep the cached session (and don't
                 // burn a /login/validate call) — only a real rejection falls through.
                 if is_transient_error(&e) {
@@ -818,8 +937,17 @@ pub fn login_or_restore(
     let mut client = CamuClient::new(normalized_url)?;
     let ctx = client.login(normalized_email, password)?;
     let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
-    let types = client.get_gatepass_types()?;
-    let passes = client.list_leave_book(&ctx.stu_id)?;
+    let (types_res, passes_res) = std::thread::scope(|s| {
+        let types_handle = s.spawn(|| client.get_gatepass_types());
+        let passes_res = client.list_leave_book(&ctx.stu_id);
+        let types_res = types_handle
+            .join()
+            .unwrap_or_else(|_| Err("Failed fetching gate pass types (worker panicked).".to_string()));
+        (types_res, passes_res)
+    });
+    let types = types_res?;
+    let passes = passes_res?;
+    let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
     Ok((client, ctx, types, passes, false))
 }
 
@@ -915,8 +1043,11 @@ pub fn import_session_cookie(input: &str) -> Result<SavedSession, String> {
 /// Client, student context, pass types, existing passes & leaves, and the account email.
 pub type RestoredSession = (CamuClient, SessionContext, Vec<GatepassType>, LeaveBook, String);
 
-/// Restores the cached session without ever calling `/login/validate`.
-pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, String> {
+/// Client, student context, existing passes & leaves, and the account email.
+pub type RestoredBookSession = (CamuClient, SessionContext, LeaveBook, String);
+
+/// Restores the cached session without calling `/login/validate`, loading only the leave book.
+pub fn restore_saved_session_book(base_url: Option<&str>) -> Result<RestoredBookSession, String> {
     let saved = load_saved_session().ok_or_else(|| "No cached session found.".to_string())?;
     if let Some(url) = base_url
         && !saved.base_url.eq_ignore_ascii_case(url.trim().trim_end_matches('/'))
@@ -925,10 +1056,18 @@ pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, 
     }
     let client = CamuClient::from_saved_session(&saved)?;
     let rejected = |e: String| if is_transient_error(&e) { e } else { format!("Session cookie was rejected: {e}") };
-    let types = client.get_gatepass_types().map_err(rejected)?;
-    let passes = client.list_leave_book(&saved.ctx.stu_id).map_err(rejected)?;
+    let book = client.list_leave_book(&saved.ctx.stu_id).map_err(rejected)?;
     let _ = write_saved_session(&client.export_session(&saved.email, &saved.ctx));
-    Ok((client, saved.ctx, types, passes, saved.email))
+    Ok((client, saved.ctx, book, saved.email))
+}
+
+/// Restores the cached session without ever calling `/login/validate`.
+pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, String> {
+    let (client, ctx, passes, email) = restore_saved_session_book(base_url)?;
+    let rejected = |e: String| if is_transient_error(&e) { e } else { format!("Session cookie was rejected: {e}") };
+    let types = client.get_gatepass_types().map_err(rejected)?;
+    let _ = write_saved_session(&client.export_session(&email, &ctx));
+    Ok((client, ctx, types, passes, email))
 }
 
 pub fn map_error_code(code: &str) -> &'static str {
@@ -985,6 +1124,18 @@ pub fn build_payload(
     }
 }
 
+pub fn extract_created_gatepass_id(crt_data: &Value) -> Option<String> {
+    if let Some(id) = crt_data.get("_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    crt_data
+        .get("gatepass")
+        .and_then(|g| g.get("_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn find_new_gatepass_id(
     crt_data: &Value,
     records_after: &[GatepassRecord],
@@ -993,15 +1144,8 @@ pub fn find_new_gatepass_id(
     todt_iso: &str,
     reason: &str,
 ) -> Option<String> {
-    if let Some(id) = crt_data.get("_id").and_then(Value::as_str) {
-        return Some(id.to_string());
-    }
-    if let Some(id) = crt_data
-        .get("gatepass")
-        .and_then(|g| g.get("_id"))
-        .and_then(Value::as_str)
-    {
-        return Some(id.to_string());
+    if let Some(id) = extract_created_gatepass_id(crt_data) {
+        return Some(id);
     }
 
     let fr_prefix = frdt_iso.get(..16).unwrap_or(frdt_iso);
@@ -1340,5 +1484,245 @@ mod tests {
         let client = CamuClient::from_saved_session(&saved).unwrap();
         let hdr = client.build_headers();
         assert_eq!(hdr.get(COOKIE).unwrap().to_str().unwrap(), "connect.sid=new; lang=en");
+    }
+
+    #[test]
+    fn write_saved_session_to_is_private_and_atomic() {
+        let dir = crate::config::tests::temp_dir("session-atomic");
+        let path = dir.join("session.json");
+        let saved = SavedSession {
+            base_url: DEFAULT_BASE_URL.into(),
+            email: "p@example.com".into(),
+            cookies: BTreeMap::from([("connect.sid".into(), "secret".into())]),
+            api_key: Some("tok".into()),
+            tz_offset: 330,
+            ctx: program_ctx(),
+        };
+        write_saved_session_to(&path, &saved).unwrap();
+        let loaded: SavedSession = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.cookies.get("connect.sid").map(String::as_str), Some("secret"));
+        assert_eq!(loaded.api_key.as_deref(), Some("tok"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind");
+    }
+
+    enum MockReply {
+        Http { status: &'static str, body: &'static str },
+        Drop,
+    }
+
+    fn spawn_mock_server(replies: Vec<MockReply>) -> (String, Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                // Drain headers + Content-Length body so reqwest doesn't hit broken pipe on POST.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                                for line in hdr_str.lines() {
+                                    if let Some(v) = line.strip_prefix("content-length:") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                match reply {
+                    MockReply::Drop => drop(stream),
+                    MockReply::Http { status, body } => {
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        });
+
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[test]
+    fn read_only_requests_retry_transient_503_and_dropped_connections() {
+        use std::sync::atomic::Ordering;
+
+        let (url, hits, handle) = spawn_mock_server(vec![
+            MockReply::Http { status: "503 Service Unavailable", body: "down" },
+            MockReply::Http {
+                status: "200 OK",
+                body: r#"{"output":{"data":{"gTypes":[{"passCd":"WE","code":"Week End"}]}}}"#,
+            },
+        ]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        let types = client.get_gatepass_types().unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].pass_cd, "WE");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        handle.join().unwrap();
+
+        let (url, hits, handle) = spawn_mock_server(vec![
+            MockReply::Drop,
+            MockReply::Http { status: "200 OK", body: r#"{"output":{"data":[]}}"# },
+        ]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        let book = client.list_leave_book("S1").unwrap();
+        assert!(book.passes.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_only_requests_do_not_retry_429_or_401() {
+        use std::sync::atomic::Ordering;
+
+        let (url, hits, handle) = spawn_mock_server(vec![MockReply::Http {
+            status: "429 Too Many Requests",
+            body: r#"{"output":{"errors":[{"message":"Too many requests."}]}}"#,
+        }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        let err = client.get_gatepass_types().unwrap_err();
+        assert!(err.contains("HTTP 429"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+
+        let (url, hits, handle) = spawn_mock_server(vec![MockReply::Http {
+            status: "401 Unauthorized",
+            body: r#"{"message":"expired"}"#,
+        }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        assert!(client.list_leave_book("S1").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mutating_requests_never_retry_503() {
+        use std::sync::atomic::Ordering;
+
+        let ctx = program_ctx();
+        let payload = build_payload(
+            &ctx,
+            "WE",
+            "2026-12-19T01:00:00Z".into(),
+            "2026-12-19T23:00:00Z".into(),
+            "outing",
+        );
+
+        let (url, hits, handle) =
+            spawn_mock_server(vec![MockReply::Http { status: "503 Service Unavailable", body: "err" }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        assert!(client.create_gatepass(&payload).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+
+        let (url, hits, handle) =
+            spawn_mock_server(vec![MockReply::Http { status: "503 Service Unavailable", body: "err" }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        assert!(client.approve_gatepass(&ctx, "GP1").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+
+        let (url, hits, handle) =
+            spawn_mock_server(vec![MockReply::Http { status: "503 Service Unavailable", body: "err" }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        assert!(client.cancel_gatepass("GP1").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+
+        let (url, hits, handle) =
+            spawn_mock_server(vec![MockReply::Http { status: "503 Service Unavailable", body: "err" }]);
+        let mut client = CamuClient::new(&url).unwrap().with_retry_policy(2, Duration::from_millis(5));
+        assert!(client.login("a@b.com", "pw").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_created_gatepass_id_skips_list_when_id_returned() {
+        use std::sync::atomic::Ordering;
+
+        // Closed port proves no HTTP request is made when _id or gatepass._id is present.
+        let client = CamuClient::new("http://127.0.0.1:9").unwrap().with_retry_policy(0, Duration::from_millis(1));
+        let mut existing = HashSet::new();
+        let id = client
+            .resolve_created_gatepass_id("S1", &json!({"_id": "NEW1"}), &mut existing, "2026-12-19", "2026-12-19", "r")
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("NEW1"));
+        assert!(existing.contains("NEW1"));
+
+        let id = client
+            .resolve_created_gatepass_id(
+                "S1",
+                &json!({"gatepass": {"_id": "NEW2"}}),
+                &mut existing,
+                "2026-12-19",
+                "2026-12-19",
+                "r",
+            )
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("NEW2"));
+        assert!(existing.contains("NEW2"));
+
+        // Missing/empty _id falls back to list_gatepasses.
+        let (url, hits, handle) = spawn_mock_server(vec![MockReply::Http {
+            status: "200 OK",
+            body: r#"{"output":{"data":[{"_id":"FALLBACK","isGatepass":true,"frdt":"2026-12-19T01:00:00Z","todt":"2026-12-19T23:00:00Z","rson":"r"}]}}"#,
+        }]);
+        let client = CamuClient::new(&url).unwrap().with_retry_policy(1, Duration::from_millis(5));
+        let id = client
+            .resolve_created_gatepass_id(
+                "S1",
+                &json!({"_id": ""}),
+                &mut existing,
+                "2026-12-19T01:00:00Z",
+                "2026-12-19T23:00:00Z",
+                "r",
+            )
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("FALLBACK"));
+        assert!(existing.contains("FALLBACK"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
     }
 }

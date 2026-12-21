@@ -11,8 +11,8 @@ use crate::leave::{
     default_leave_index, match_periods, try_leave_payload,
 };
 use crate::api::{
-    self, CamuClient, GatepassRecord, GatepassType, LeaveBook, SessionContext, build_payload, find_new_gatepass_id,
-    format_camu_iso, login_or_restore, parse_flexible_date, parse_flexible_time,
+    self, CamuClient, GatepassRecord, GatepassType, LeaveBook, SessionContext, build_payload, format_camu_iso,
+    login_or_restore, parse_flexible_date, parse_flexible_time,
 };
 use crate::config::{self, ApplyMode, Config, MAX_RANGE_DAYS};
 use crate::cron::{self, CronStatus};
@@ -4350,23 +4350,33 @@ fn run_batch(
         });
     };
 
-    let mut existing_ids: HashSet<String> = client
-        .list_gatepasses(&ctx.stu_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| !r.id.is_empty())
-        .map(|r| r.id)
-        .collect();
+    let needs_existing_ids = auto_approve
+        && plan
+            .iter()
+            .any(|item| matches!(item.action(auto_approve, skip_existing), PlanAction::Create | PlanAction::Duplicate));
+    let mut existing_ids: HashSet<String> = if needs_existing_ids {
+        client
+            .list_gatepasses(&ctx.stu_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r.id.is_empty())
+            .map(|r| r.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
+    let mut did_request = false;
     for (idx, item) in plan.iter().enumerate() {
-        if idx > 0 {
-            thread::sleep(std::time::Duration::from_millis(350));
-        }
         let done = idx + 1;
         let day = item.date.format("%a %d %b").to_string();
 
         match item.action(auto_approve, skip_existing) {
             PlanAction::Approve => {
+                if did_request {
+                    thread::sleep(std::time::Duration::from_millis(350));
+                }
+                did_request = true;
                 let id = item.pending_approval_id.clone().unwrap_or_default();
                 match client.approve_gatepass(&ctx, &id) {
                     Ok(_) => {
@@ -4388,6 +4398,10 @@ fn run_batch(
             PlanAction::Create | PlanAction::Duplicate => {}
         }
 
+        if did_request {
+            thread::sleep(std::time::Duration::from_millis(350));
+        }
+        did_request = true;
         let payload = build_payload(&ctx, &pass_cd, item.frdt_iso.clone(), item.todt_iso.clone(), &reason);
         let crt_data = match client.create_gatepass(&payload) {
             Ok(d) => d,
@@ -4402,27 +4416,27 @@ fn run_batch(
             log(done, LogKind::Success, format!("{day} · created (pending approval)"));
             continue;
         }
-        match client.list_gatepasses(&ctx.stu_id) {
-            Ok(after) => {
-                let new_id =
-                    find_new_gatepass_id(&crt_data, &after, &existing_ids, &item.frdt_iso, &item.todt_iso, &reason);
-                existing_ids.extend(after.into_iter().filter(|r| !r.id.is_empty()).map(|r| r.id));
-                match new_id {
-                    Some(id) => match client.approve_gatepass(&ctx, &id) {
-                        Ok(_) => {
-                            approved += 1;
-                            log(done, LogKind::Success, format!("{day} · created & approved"));
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            log(done, LogKind::Error, format!("{day} · created, approve failed: {e}"));
-                        }
-                    },
-                    None => {
-                        failed += 1;
-                        log(done, LogKind::Error, format!("{day} · created, but couldn't find it to approve"));
-                    }
+        match client.resolve_created_gatepass_id(
+            &ctx.stu_id,
+            &crt_data,
+            &mut existing_ids,
+            &item.frdt_iso,
+            &item.todt_iso,
+            &reason,
+        ) {
+            Ok(Some(id)) => match client.approve_gatepass(&ctx, &id) {
+                Ok(_) => {
+                    approved += 1;
+                    log(done, LogKind::Success, format!("{day} · created & approved"));
                 }
+                Err(e) => {
+                    failed += 1;
+                    log(done, LogKind::Error, format!("{day} · created, approve failed: {e}"));
+                }
+            },
+            Ok(None) => {
+                failed += 1;
+                log(done, LogKind::Error, format!("{day} · created, but couldn't find it to approve"));
             }
             Err(e) => {
                 failed += 1;
